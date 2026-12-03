@@ -87,6 +87,12 @@ def country_wide(cfg):
     return cfg.get("locations", {}).get("mode", "country") != "nearby"
 
 
+def boost(cfg, name):
+    """'Pull more' from a source (set in the app, search.json → pull_more: {source: until}): search it 3x deeper until then."""
+    until = (cfg.get("pull_more") or {}).get(name)
+    return 3 if until and str(until) > datetime.now(timezone.utc).isoformat() else 1
+
+
 def key_queries(cfg, n):
     """The n best search phrases: ones containing a must-have title word first (sources with call limits only use a few)."""
     qs = list(dict.fromkeys(q.strip() for q in cfg.get("queries", []) if q and q.strip()))
@@ -266,7 +272,8 @@ def amazon_jobs(cfg, report):
     if not cfg.get("sources", {}).get("amazon_jobs", True):
         report["amazon.jobs"] = "off"
         return []
-    queries = key_queries(cfg, 6) + query_words(cfg, 4)
+    b = boost(cfg, "amazon_jobs")
+    queries = list(dict.fromkeys(key_queries(cfg, 6 * b) + query_words(cfg, 4 * b)))
     country = COUNTRY_NAMES.get(home_country(cfg), "Canada")
     for loc in ([country] if country_wide(cfg) or not places(cfg) else []) + places(cfg):
         for q in queries:
@@ -297,7 +304,7 @@ def _amazon_date(s):
 
 def remotive(cfg, report):
     jobs, seen = [], set()
-    for q in cfg["queries"]:
+    for q in list(dict.fromkeys(cfg["queries"] + (query_words(cfg, 8) if boost(cfg, "remotive") > 1 else []))):
         d = _json(get("https://remotive.com/api/remote-jobs", params={"search": q, "limit": 100}))
         for j in (d or {}).get("jobs", []):
             if j.get("id") in seen:
@@ -330,7 +337,8 @@ def remoteok(cfg, report):
 
 def himalayas(cfg, report):
     jobs, seen = [], set()
-    for q in cfg["queries"][:10]:
+    b = boost(cfg, "himalayas")
+    for q in list(dict.fromkeys(cfg["queries"][:10 * b] + (query_words(cfg, 8) if b > 1 else []))):
         d = _json(get("https://himalayas.app/jobs/api/search", params={"q": q, "limit": 50}))
         if d is None:
             d = _json(get("https://himalayas.app/jobs/api", params={"limit": 100}))
@@ -353,7 +361,7 @@ def himalayas(cfg, report):
 
 def jobicy(cfg, report):
     jobs, seen = [], set()
-    for tag in query_words(cfg, 7):
+    for tag in query_words(cfg, 7 * boost(cfg, "jobicy")):
         d = _json(get("https://jobicy.com/api/v2/remote-jobs", params={"count": 50, "tag": tag}))
         for j in (d or {}).get("jobs", []):
             if j.get("id") in seen:
@@ -399,7 +407,7 @@ def themuse(cfg, report):
     jobs = []
     cats = ["Account Management", "Sales", "Marketing", "Retail", "Business Operations", "Product Management", "Advertising and Marketing"]
     for loc in [p.split(",")[0] + ", " + COUNTRY_NAMES.get(home_country(cfg), "Canada") for p in places(cfg)[:1]] + ["Flexible / Remote"]:
-        for page in range(0, 3):
+        for page in range(0, 3 * boost(cfg, "themuse")):
             params = [("page", page), ("location", loc)] + [("category", c) for c in cats]
             d = _json(get("https://www.themuse.com/api/public/jobs", params=params))
             res = (d or {}).get("results", [])
@@ -425,7 +433,8 @@ def jobbank(cfg, report):
     if home_country(cfg) != "ca":
         report["jobbank"] = "Canada only"
         return []
-    for q in key_queries(cfg, 6) + query_words(cfg, 4):
+    b = boost(cfg, "jobbank")
+    for q in list(dict.fromkeys(key_queries(cfg, 6 * b) + query_words(cfg, 4 * b))):
         for loc in places(cfg) + ([""] if country_wide(cfg) or not places(cfg) else []):
             params = {"searchstring": q, "sort": "D"}
             if loc:
@@ -467,7 +476,7 @@ def eluta(cfg, report):
     if home_country(cfg) != "ca":
         report["eluta"] = "Canada only"
         return []
-    for q in key_queries(cfg, 10):
+    for q in key_queries(cfg, 10 * boost(cfg, "eluta")):
         for loc in [p.split(",")[0] for p in places(cfg)] + (["Canada"] if country_wide(cfg) or not places(cfg) else []):
             r = get("https://www.eluta.ca/rss", params={"q": q, "l": loc})
             code = str(getattr(r, "status_code", "none"))
@@ -515,9 +524,11 @@ def jsearch(cfg, report, state):
         report["jsearch"] = "skipped (no RAPIDAPI_KEY secret)"
         return []
     today = datetime.now(timezone.utc).date().isoformat()
-    if state.get("jsearch_day") == today:
+    b = boost(cfg, "jsearch")
+    if state.get("jsearch_day") == today and not (b > 1 and state.get("jsearch_boost_day") != today):
         report["jsearch"] = "already ran today (free tier: once a day)"
         return []
+    boosted_pass = state.get("jsearch_day") == today
     month = today[:7]
     if state.get("jsearch_month") != month:
         state["jsearch_month"], state["jsearch_calls"] = month, 0
@@ -529,8 +540,10 @@ def jsearch(cfg, report, state):
     country = home_country(cfg)
     # "Scarborough, ON, Canada" -> "Scarborough, ON": Google for Jobs matches city + province best; also search the whole country
     where = [", ".join(p.split(",")[:2]).strip() for p in places(cfg)][:2] + [COUNTRY_NAMES.get(country, "")]
-    plan = [(f"{q} in {where[i % len(where)]}", country) for i, q in enumerate(key_queries(cfg, 5))] + \
+    plan = [(f"{q} in {where[i % len(where)]}", country) for i, q in enumerate(key_queries(cfg, 5 * b))] + \
            [(f"{key_queries(cfg, 1)[0] if key_queries(cfg, 1) else 'jobs'} remote", country)]
+    if boosted_pass:  # the day's normal searches already ran: use the ones it didn't
+        plan = plan[cfg.get("jsearch_per_day", 6):]
     for q, country in plan[: min(cfg.get("jsearch_per_day", 6), left)]:
         state["jsearch_calls"] = state.get("jsearch_calls", 0) + 1
         params = {"query": q, "country": country, "date_posted": "week"}
@@ -564,6 +577,8 @@ def jsearch(cfg, report, state):
         time.sleep(1)
     if jobs or "jsearch_error" not in report:
         state["jsearch_day"] = today  # a failed attempt doesn't use up the day
+        if boosted_pass:
+            state["jsearch_boost_day"] = today
     report["jsearch"] = len(jobs)
     report["jsearch_used_this_month"] = state.get("jsearch_calls", 0)
     return jobs
@@ -586,7 +601,10 @@ def adzuna(cfg, report):
     if cfg["locations"].get("include_us_remote") and home == "ca":
         plan.append(("us", "remote", 0))
     for country, where, dist in plan:
-        for q in key_queries(cfg, 6):
+        b = boost(cfg, "adzuna")
+        # keyed API shared by everyone: go moderately deeper (3 more phrases, page 2 for the top 4)
+        qs = key_queries(cfg, 9 if b > 1 else 6)
+        for q, page in [(q, 1) for q in qs] + ([(q, 2) for q in qs[:4]] if b > 1 else []):
             params = {"app_id": app_id, "app_key": app_key, "what": q, "results_per_page": 50,
                       "max_days_old": cfg.get("max_age_days", 30), "sort_by": "date", "content-type": "application/json"}
             if where == "remote":
@@ -594,7 +612,9 @@ def adzuna(cfg, report):
             elif where:
                 params["where"] = where
                 params["distance"] = dist
-            d = _json(get(f"https://api.adzuna.com/v1/api/jobs/{country}/search/1", params=params))
+            d = _json(get(f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}", params=params))
+            if page > 1 and not (d or {}).get("results"):
+                continue
             for j in (d or {}).get("results", []):
                 loc = (j.get("location") or {}).get("display_name", "")
                 cname = COUNTRY_NAMES.get(country, country.upper())
@@ -617,8 +637,10 @@ def jooble(cfg, report):
         return []
     jobs = []
     for loc in places(cfg) + ["Remote"]:
-        for q in key_queries(cfg, 5):
-            d = _json(post(f"https://jooble.org/api/{key}", json_body={"keywords": q, "location": loc, "page": 1}))
+        b = boost(cfg, "jooble")
+        qs = key_queries(cfg, 8 if b > 1 else 5)
+        for q, page in [(q, 1) for q in qs] + ([(q, 2) for q in qs[:4]] if b > 1 else []):
+            d = _json(post(f"https://jooble.org/api/{key}", json_body={"keywords": q, "location": loc, "page": page}))
             for j in (d or {}).get("jobs", []):
                 l = j.get("location", "")
                 if loc != "Remote" and "," not in l:

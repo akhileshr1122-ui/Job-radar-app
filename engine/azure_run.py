@@ -247,11 +247,15 @@ def run_user(uid, pool_path, kind, extra_args=()):
                 load_geocache(json.load(open(os.path.join(root, "data", "geocache.json"), encoding="utf-8")))
                 up, gone = upload_user(uid, root, set(downloaded), since)
                 ok = p.returncode == 0
-                set_status(uid, state="finished", ok=ok, finished=now(), kind=kind,
-                           note="" if ok else (out.strip().splitlines() or ["failed"])[-1][:300])
+                why = (out.strip().splitlines() or [""])[-1][:300]
+                if not ok and p.returncode in (-9, 137):
+                    why = "stopped by the system: out of memory"
+                elif not ok and not why:
+                    why = f"stopped (exit code {p.returncode})"
+                set_status(uid, state="finished", ok=ok, finished=now(), kind=kind, note="" if ok else why)
                 log(f"{uid}: {'ok' if ok else 'FAILED'} ({kind}), {up} files up, {gone} removed")
                 if not ok:
-                    log(out[-3000:])
+                    log(f"exit code {p.returncode}: " + (out[-3000:] or "(no output)"))
             except subprocess.TimeoutExpired:
                 set_status(uid, state="finished", ok=False, finished=now(), note="took too long")
                 log(f"{uid}: timed out")
@@ -320,7 +324,26 @@ def signature(cfg):
     return json.dumps({k: cfg.get(k) for k in keys}, sort_keys=True)
 
 
+POOL_PATH = os.path.join(tempfile.gettempdir(), "pool.json")
+
+
 def bulk():
+    """Every 4 hours: build the shared pool in a separate process (it holds every download in memory, and a process
+    only gives memory back when it ends), then match it for each person with the whole container's memory free."""
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "fetch"], timeout=5400)
+    if p.returncode != 0:
+        log(f"pool search stopped (exit {p.returncode}{', out of memory' if p.returncode in (-9, 137) else ''}); matching the last saved pool")
+        latest_pool()
+    if not os.path.exists(POOL_PATH):
+        latest_pool()
+    load_geocache(get_json("shared/geocache.json", {}) or {})
+    for uid in users():  # includes people who haven't uploaded a resume yet (they get the 'upload' note)
+        run_user(uid, POOL_PATH, "search")
+    put_json("shared/geocache.json", geocache())
+    log("bulk done")
+
+
+def fetch_pool():
     template = json.load(open(os.path.join(HERE, "..", "profile", "search.json"), encoding="utf-8"))
     people = {}
     for uid in users():
@@ -370,10 +393,10 @@ def bulk():
             seen.add(k)
             uniq.append(j)
     payload = {"updated": now(), "report": report, "jobs": uniq}
-    pool_path = os.path.join(tempfile.gettempdir(), "pool.json")
-    with open(pool_path, "w", encoding="utf-8") as fh:
+    with open(POOL_PATH, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
-    box.upload_blob("shared/pool.json", open(pool_path, "rb"), overwrite=True)
+    with open(POOL_PATH, "rb") as fh:
+        box.upload_blob("shared/pool.json", fh, overwrite=True)
     # public numbers for the homepage (counts only, no postings)
     by = {}
     for j in uniq:
@@ -388,19 +411,14 @@ def bulk():
                                    "companies": len({(j.get("company") or "").strip().lower() for j in uniq if j.get("company")}), "groups": groups})
     put_json("shared/ats_cache.json", cache)
     put_json("shared/jsearch_state.json", jstate)
-    log(f"pool saved: {len(uniq)} postings")
-
-    everyone = users()  # includes people who haven't uploaded a resume yet (they get the 'upload' note)
-    for uid in everyone:
-        run_user(uid, pool_path, "search")
     put_json("shared/geocache.json", geocache())
-    log("bulk done")
+    log(f"pool saved: {len(uniq)} postings")
 
 
 # ------------------------------------------------------------------ on-demand runs
 
 def latest_pool():
-    path = os.path.join(tempfile.gettempdir(), "pool.json")
+    path = POOL_PATH
     try:
         with open(path, "wb") as fh:
             fh.write(box.download_blob("shared/pool.json").readall())
@@ -451,4 +469,4 @@ def queue():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "bulk"
-    {"bulk": bulk, "queue": queue}[mode]()
+    {"bulk": bulk, "queue": queue, "fetch": fetch_pool}[mode]()
