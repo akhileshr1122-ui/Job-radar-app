@@ -13,6 +13,7 @@ Usage:
 import argparse
 import glob
 import hashlib
+import html
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import sources  # noqa: E402
 from score import score  # noqa: E402
 import importer  # noqa: E402
 import related  # noqa: E402
+import verify  # noqa: E402
 import tailor as tailor_mod  # noqa: E402
 from tailor import ai_available, all_skills, interview_prep, keyword_tailor, tailor  # noqa: E402
 from util import classify_location, geocache, geocode, job_id, load_geocache, norm, now_iso, safe_url  # noqa: E402
@@ -351,6 +353,9 @@ def main(argv=None):
                 raw += mine
                 report.update(my_report)
     elif not args.requests_only:
+        prev_jobs = (load(os.path.join(DATA, "jobs.json"), {}) or {}).get("jobs", [])
+        cand = cfg.setdefault("ats_companies", {}).setdefault("candidates", [])
+        cfg["ats_companies"]["candidates"] = list(dict.fromkeys(cand + verify.companies_to_check(prev_jobs)))
         raw, report = sources.fetch_all(cfg, cache, run_state)
         for p in profs[1:]:  # the other profiles' own search phrases
             mine, _ = sources.fetch_user(p["cfg"], run_state)
@@ -570,7 +575,22 @@ def main(argv=None):
         except OSError:
             pass
 
+    for j in merged.values():
+        for k in ("title", "company", "location"):
+            if "&" in (j.get(k) or ""):
+                j[k] = html.unescape(html.unescape(j[k]))
     jobs = sorted(merged.values(), key=lambda j: (-j["score"], j.get("posted") or ""))
+    # Still open? Look for each job on the company's own career site (never by opening job-board links)
+    if raw:
+        idx, full = verify.build_index(raw, report)
+        for j in jobs:
+            v = verify.check(j, idx, full)
+            prev = j.get("verify") or {}
+            v["checked"] = started
+            v["missing_runs"] = prev.get("missing_runs", 0) + 1 if v["state"] == "not_found" else 0
+            j["verify"] = v
+        counts = {s: sum(1 for j in jobs if j["verify"]["state"] == s) for s in ("company", "not_found", "unchecked")}
+        print(f"company sites: {counts['company']} found there, {counts['not_found']} missing there, {counts['unchecked']} can't check")
     new_count = sum(1 for j in jobs if j["first_seen"] == started)
     save(os.path.join(DATA, "jobs.json"), {"updated": started, "count": len(jobs), "new_this_run": new_count,
                                            "profile_hash": profile_hash, "jobs": jobs,

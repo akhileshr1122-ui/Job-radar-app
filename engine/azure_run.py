@@ -28,7 +28,8 @@ from azure.core.exceptions import HttpResponseError, ResourceExistsError, Resour
 from azure.storage.blob import BlobServiceClient  # noqa: E402
 from azure.storage.queue import QueueClient  # noqa: E402
 
-import sources  # noqa: E402
+import sources
+import verify  # noqa: E402
 from util import geocache, load_geocache  # noqa: E402
 
 CONN = os.environ["STORAGE_CONNECTION"]
@@ -360,7 +361,11 @@ def fetch_pool():
     pool, report = [], {"people": n_people, "profiles": len(people), "searched": now()}
 
     if people:
-        shared, rep = sources.fetch_shared(union_cfg(list(people.values()), template), cache)
+        u = union_cfg(list(people.values()), template)
+        # read the career sites of companies people found on job boards, to confirm their jobs are still open
+        seen_jobs = [j for uid in users() for j in ((get_json(f"users/{uid}/data/jobs.json", {}) or {}).get("jobs") or [])]
+        u["ats_companies"]["candidates"] = list(dict.fromkeys(u["ats_companies"]["candidates"] + verify.companies_to_check(seen_jobs)))
+        shared, rep = sources.fetch_shared(u, cache)
         pool += shared
         report.update(rep)
         log(f"shared sources: {len(shared)} postings")

@@ -7,6 +7,7 @@ Fetchers never raise: failures are recorded in the per-source report.
 """
 import json
 import os
+import html
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -26,11 +27,12 @@ def _job(**kw):
     base = {"title": "", "company": "", "location": "", "remote": False, "url": "", "apply_url": "", "source": "",
             "source_id": "", "posted": "", "description": "", "salary": ""}
     base.update({k: (v if v is not None else base.get(k, "")) for k, v in kw.items()})
-    base["title"] = (base["title"] or "").strip()
-    base["company"] = (base["company"] or "").strip()
+    # some feeds send HTML entities ("&amp;", "&#8211;"); twice, for ones encoded twice ("&amp;amp;")
+    base["title"] = html.unescape(html.unescape(str(base["title"] or ""))).strip()
+    base["company"] = html.unescape(html.unescape(str(base["company"] or ""))).strip()
     base["salary"] = str(base["salary"] or "")
     base["description"] = str(base["description"] or "")
-    base["location"] = str(base["location"] or "")
+    base["location"] = html.unescape(str(base["location"] or ""))
     base["url"], base["apply_url"] = safe_url(base["url"]), safe_url(base["apply_url"])
     if not base["apply_url"]:
         base["apply_url"] = base["url"]
