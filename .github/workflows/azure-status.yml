@@ -66,7 +66,7 @@ jobs:
             az containerapp job execution list -n $job -g "$RG" --query "[0:8].{s:properties.status,t:properties.startTime,e:properties.endTime}" -o tsv >> $d/detail.txt 2>&1
           done
           echo "=== recent queue job logs" >> $d/detail.txt
-          az monitor log-analytics query -w "$ws" --analytics-query "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(4d) | extend g = strcat(column_ifexists('ContainerJobName_s', ''), column_ifexists('ContainerGroupName_s', '')), m = strcat(column_ifexists('Log_s', ''), column_ifexists('Log', '')) | where g contains 'jobradar-queue' | order by TimeGenerated desc | take 400 | project TimeGenerated, m" -o tsv >> $d/detail.txt 2>&1 || true
+          az monitor log-analytics query -w "$ws" --analytics-query "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(4d) | extend g = strcat(column_ifexists('ContainerJobName_s', ''), column_ifexists('ContainerGroupName_s', '')), m = strcat(column_ifexists('Log_s', ''), column_ifexists('Log', '')) | where g contains 'jobradar-' and (m contains 'FAILED' or m contains 'Killed' or m contains 'Traceback' or m contains 'Error' or m contains 'MemoryError' or m contains 'bulk search' or m contains 'pool') | order by TimeGenerated desc | take 300 | project TimeGenerated, m" -o tsv >> $d/detail.txt 2>&1 || true
           gzip -9 $d/detail.txt
           openssl rand -hex 32 > $d/k
           openssl enc -aes-256-cbc -pbkdf2 -salt -in $d/detail.txt.gz -out $d/detail.enc -pass file:$d/k
