@@ -8,6 +8,10 @@ import { Home, Tracker, Documents, Insights, PlanPage, AdminPage } from "./pages
 import { Coverage, UsagePage } from "./dash.js";
 import { planById } from "./plans.js";
 import { loadRelated, relatedTitles, relatedKeywords, directions } from "./related.js";
+import { sourceInfo, sourcesIn, pulling, PULL_LABEL } from "./sources.js";
+
+const esc = (t) => String(t || "this company");
+const SrcBadge = ({ src, size }) => { const s = sourceInfo(src); return html`<i class=${"srcmono" + (size ? " " + size : "")} style=${`background:${s.color}`} aria-hidden="true">${s.mono}</i>`; };
 
 // ------------------------------------------------------------------ app
 
@@ -494,12 +498,43 @@ function Onboard({ resume, say, refresh, file }) {
 
 // ------------------------------------------------------------------ job list
 
-function JobList({ jobs, statuses, sel, setSel, counts, onAdd, file, loading, refresh, search, profiles, profileOf, active }) {
+function JobList({ jobs, statuses, sel, setSel, counts, onAdd, file, loading, refresh, search, setSearch, say, profiles, profileOf, active }) {
   const [tab, setTab] = useState(restore("jr.tab", "inbox"));
+  const [src, setSrcRaw] = useState(restore("jr.src", "all"));
+  const setSrc = (k) => { setSrcRaw(k); store("jr.src", k); };
+  const [srcOpen, setSrcOpen] = useState(false);
+  const [pullBusy, setPullBusy] = useState(false);
+  useEffect(() => {
+    if (!srcOpen) return;
+    const close = (e) => { if (!e.target.closest?.(".srcpick")) setSrcOpen(false); };
+    addEventListener("click", close);
+    return () => removeEventListener("click", close);
+  }, [srcOpen]);
+  const srcs = sourcesIn(jobs);
+  const cur = src === "all" ? null : sourceInfo(src);
+  const on = pulling(search);
+  // Pull more: search this source deeper on every profile for 7 days; saving the settings starts a search right away
+  async function pullMore(engineSrc, stop) {
+    setPullBusy(true);
+    try {
+      const until = new Date(Date.now() + 7 * 864e5).toISOString();
+      const edit = (c) => { const n = clone(c || {}); n.pull_more = { ...(n.pull_more || {}) }; if (stop) delete n.pull_more[engineSrc]; else n.pull_more[engineSrc] = until; return n; };
+      const main = edit(search);
+      await gh.putText("profile/search.json", JSON.stringify(main, null, 2) + "\n", stop ? "app: stop pulling more" : "app: pull more from " + engineSrc);
+      setSearch(main); store("jr.search", main);
+      for (const p of (profiles || []).filter((x) => x.id !== "main")) {
+        const c = await gh.json(`profiles/${p.id}/search.json`).catch(() => null);
+        if (c) await gh.putText(`profiles/${p.id}/search.json`, JSON.stringify(edit(c), null, 2) + "\n", "app: pull more");
+      }
+      say(stop ? `Back to the normal search for ${PULL_LABEL[engineSrc]}.`
+        : `Pulling more from ${PULL_LABEL[engineSrc]} for the next 7 days. A deeper search has started; new jobs arrive in about 10 minutes.`);
+    } catch (e) { say(e.message); }
+    setPullBusy(false);
+  }
   const many = (profiles || []).length > 1 && active === "all";
   const [q, setQ] = useState("");
   const [where, setWhere] = useState(restore("jr.where", ""));
-  const [f, setF] = useState(restore("jr.filters", { remote: false, ready: false, newest: false, home: false }));
+  const [f, setF] = useState(restore("jr.filters", { remote: false, ready: false, newest: false, home: false, fresh: false, open: false }));
   useEffect(() => store("jr.tab", tab), [tab]);
   useEffect(() => store("jr.filters", f), [f]);
   useEffect(() => store("jr.where", where), [where]);
@@ -507,6 +542,9 @@ function JobList({ jobs, statuses, sel, setSel, counts, onAdd, file, loading, re
   const home = (search?.locations?.country || "CA");
 
   let list = jobs.filter((j) => (tab === "inbox" ? !st(j) : tab === "saved" ? st(j) === "saved" : PIPE.includes(st(j))));
+  if (cur) list = list.filter((j) => (j.source || "web").toLowerCase() === cur.key);
+  if (f.fresh) list = list.filter((j) => ageHours(j) <= 30 * 24);
+  if (f.open) list = list.filter((j) => j.verify?.state !== "not_found");
   if (f.remote) list = list.filter((j) => j.remote);
   if (f.home) list = list.filter((j) => j.country === home);
   if (f.ready) list = list.filter((j) => j.resume_pdf);
@@ -532,7 +570,28 @@ function JobList({ jobs, statuses, sel, setSel, counts, onAdd, file, loading, re
         <button class="chip" aria-pressed=${f.remote} onClick=${() => toggle("remote")}>Remote</button>
         <button class="chip" aria-pressed=${f.ready} onClick=${() => toggle("ready")}>Resume ready</button>
         <button class="chip" aria-pressed=${f.newest} onClick=${() => toggle("newest")}>${f.newest ? "Newest first" : "Best match first"}</button>
+        <button class="chip" aria-pressed=${f.fresh} onClick=${() => toggle("fresh")}>Last 30 days</button>
+        <button class="chip" aria-pressed=${f.open} onClick=${() => toggle("open")} title="Hide jobs we couldn't find on the company's own career site">Hide likely closed</button>
+        <div class="srcpick">
+          <button class="chip" aria-pressed=${!!cur} aria-haspopup="menu" aria-expanded=${srcOpen} onClick=${() => setSrcOpen(!srcOpen)}>
+            ${cur ? html`<${SrcBadge} src=${cur.key} size="xs" /> ${cur.name}` : "All sources"} ▾</button>
+          ${srcOpen ? html`<div class="menu srcmenu" role="menu">
+            <button role="menuitemradio" aria-checked=${!cur} onClick=${() => { setSrc("all"); setSrcOpen(false); }}><span>All sources</span><small>${jobs.length}</small></button>
+            <hr />
+            ${srcs.map((x) => html`<button role="menuitemradio" aria-checked=${cur?.key === x.key} onClick=${() => { setSrc(x.key); setSrcOpen(false); }}>
+              <span class="srcname"><${SrcBadge} src=${x.key} size="xs" /> ${x.name}${x.pull && on[x.pull] ? html` <em class="pullon">pulling more</em>` : null}</span><small>${x.count}</small></button>`)}
+          </div>` : null}
+        </div>
       </div>
+      ${cur ? html`<div class="srcbar">
+        <${SrcBadge} src=${cur.key} />
+        <div class="srcbar-text"><b>${cur.name}</b><small>${list.length} of ${srcs.find((x) => x.key === cur.key)?.count || 0} jobs shown${cur.via ? ` · via ${cur.via}` : ""}${cur.pull && on[cur.pull] ? ` · pulling more until ${new Date(on[cur.pull]).toLocaleDateString(undefined, { month: "short", day: "numeric" })}` : ""}</small></div>
+        ${cur.pull ? (on[cur.pull]
+          ? html`<button class="btn small" disabled=${pullBusy} onClick=${() => pullMore(cur.pull, true)}>Stop</button>`
+          : html`<button class="btn small primary" disabled=${pullBusy} onClick=${() => pullMore(cur.pull)}>${pullBusy ? "Starting…" : `Pull more from ${cur.via ? "Google Jobs" : cur.name}`}</button>`)
+          : html`<span class="hint srcnote">Already reads this whole feed</span>`}
+        <button class="iconbtn" aria-label="Show all sources" onClick=${() => setSrc("all")}>×</button>
+      </div>` : null}
     </div>
     <div class="tabs" role="tablist">
       ${[["inbox", "Inbox", counts.inbox], ["saved", "Saved", counts.saved], ["applied", "Applied", counts.applied]].map(([k, l, n]) =>
@@ -547,6 +606,11 @@ function JobList({ jobs, statuses, sel, setSel, counts, onAdd, file, loading, re
             <div class="t">${j.title}</div>
             <div class="m">${j.company}${j.location ? `, ${j.location}` : ""}</div>
             <div class="tags">
+              <span class="tag src" title=${"From " + sourceInfo(j.source).name + (j.also_on?.length ? " and " + j.also_on.map((x) => sourceInfo(x).name).join(", ") : "")}><${SrcBadge} src=${j.source} size="xs" />${sourceInfo(j.source).name}${j.also_on?.length ? html`<b class="more">+${j.also_on.length}</b>` : null}</span>
+              ${j.verify?.state === "company" && !sourceInfo(j.source).pull && j.source !== "manual" ? null
+                : j.verify?.state === "company" ? html`<span class="tag ok" title=${"Also on the company's career site (" + j.verify.via + ")"}>✓ On company site</span>`
+                : j.verify?.state === "not_found" ? html`<span class="tag warn" title=${"We read the company's " + j.verify.via + " career site and this job isn't there"}>Not on company site</span>` : null}
+              ${ageHours(j) > 30 * 24 ? html`<span class="tag old" title="Older postings are often already filled">Posted ${age(j)} ago</span>` : null}
               ${PIPE.includes(st(j)) ? html`<span class=${"tag st-" + st(j)}>${LABEL[st(j)]}</span>` : null}
               ${newIds.has(j.id) ? html`<span class="tag new">New</span>` : null}
               ${many ? html`<span class="tag profile">${profileOf(j).name}</span>` : null}
@@ -632,7 +696,11 @@ function Detail({ job, resume, base, statuses, setStatus, say, setSel, profile }
     <div class="dhead"><${Ring} score=${job.score} big />
       <div><h2>${job.title}</h2>
         <div class="co">${job.company}${job.location ? `, ${job.location}` : ""}</div>
-        <div class="hint">${[job.salary, age(job) && `posted ${age(job)} ago`, `via ${job.source}${job.also_on?.length ? " and " + job.also_on.join(", ") : ""}`].filter(Boolean).join(", ")}</div>
+        <div class="hint">${[job.salary, age(job) && `posted ${age(job)} ago`].filter(Boolean).join(", ")}</div>
+        <div class="srcline">Found on ${[job.source, ...(job.also_on || [])].map((x) => html`<span class="tag src"><${SrcBadge} src=${x} size="xs" />${sourceInfo(x).name}</span>`)}${sourceInfo(job.source).via ? html` <span class="hint">via ${sourceInfo(job.source).via}</span>` : null}</div>
+        ${job.verify?.state === "company" && sourceInfo(job.source).pull ? html`<div class="verify ok">✓ Also on the company's own career site (${job.verify.via}).${safeUrl(job.verify.url) ? html` <a href=${safeUrl(job.verify.url)} target="_blank" rel="noopener noreferrer">Apply there directly</a>` : null}</div>`
+          : job.verify?.state === "not_found" ? html`<div class="verify warn">We read ${esc(job.company)}'s career site (${job.verify.via}) and this job isn't listed there${job.verify.missing_runs > 1 ? ` (${job.verify.missing_runs} searches in a row)` : ""}. It may be filled or closed; check before applying.</div>`
+          : job.verify?.state === "unchecked" && sourceInfo(job.source).pull ? html`<div class="verify">We can't read ${esc(job.company)}'s career site, so we couldn't confirm this job is still open.${ageHours(job) > 30 * 24 ? ` It was posted ${age(job)} ago.` : ""}</div>` : null}
         ${profile ? html`<div class="hint">Matched your <b>${profile.name}</b> profile; the resume below is built from it.</div>` : null}
       </div></div>
 
